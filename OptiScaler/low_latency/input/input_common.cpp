@@ -180,11 +180,13 @@ const char* InputCommon::output_unavailable(LowLatencyMode output, API api)
 
 bool InputCommon::driver_reflex_available(API api)
 {
-    if (IdentifyGpu::getPrimaryGpu().vendorId != VendorId::Nvidia)
-        return false;
-
+    // On Vulkan only the extension matters, so non-Nvidia GPUs can use Reflex when something else
+    // provides VK_NV_low_latency2 (e.g. low_latency_layer with LOW_LATENCY_LAYER_REFLEX=1)
     if (api == API::Vulkan)
         return VulkanHooks::o_vkSetLatencySleepModeNV != nullptr;
+
+    if (IdentifyGpu::getPrimaryGpu().vendorId != VendorId::Nvidia)
+        return false;
 
     return !fakenvapi::isUsingAsMainNvapi();
 }
