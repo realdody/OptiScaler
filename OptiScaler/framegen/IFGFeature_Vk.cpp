@@ -249,7 +249,7 @@ void IFGFeature_Vk::OnDeviceDestroyed()
 bool IFGFeature_Vk::OwnsQueue(VkQueue queue) const
 {
     return std::ranges::any_of(_extraQueues, [&](const ExtraQueue& extra)
-                               { return extra.queue != VK_NULL_HANDLE && extra.queue == queue; });
+                               { return extra.queue != VK_NULL_HANDLE && extra.queue == queue && !extra.borrowed; });
 }
 
 void IFGFeature_Vk::DestroyCopy(ImageCopy& copy)

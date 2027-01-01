@@ -4,11 +4,17 @@
 #include <State.h>
 #include <hooks/Reflex_Hooks.h>
 #include <hooks/Vulkan_Hooks.h>
+#include <hooks/SharedQueues_Vk.h>
 #include <hooks/FG_Hooks.h>
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <misc/DeferredRelease.h>
 
 #include <magic_enum.hpp>
+
+#include <algorithm>
+#include <bit>
+#include <climits>
+#include <span>
 
 DLSSG_Vk::DLSSG_Vk() : IFGFeature_Vk(), DLSSG_Common(), IFGFeature()
 {
@@ -117,13 +123,169 @@ void DLSSG_Vk::PrepareDevice(VkPhysicalDevice physicalDevice, VkDeviceCreateInfo
             _extraQueues[i].flags = VK_QUEUE_COMPUTE_BIT;
     }
 
+    for (auto& queue : _extraQueues)
+        queue.borrowed = false;
+
+    const std::vector<VkDeviceQueueCreateInfo> gameQueues(
+        createInfo.pQueueCreateInfos, createInfo.pQueueCreateInfos + createInfo.queueCreateInfoCount);
+
     IFGFeature_Vk::PrepareDevice(physicalDevice, createInfo);
+    FillMissingQueues(physicalDevice, gameQueues);
+
+    // Past the indices of every real queue
+    _firstAliasIndex = 0;
+
+    for (uint32_t i = 0; i < createInfo.queueCreateInfoCount; i++)
+        _firstAliasIndex = (std::max) (_firstAliasIndex, createInfo.pQueueCreateInfos[i].queueCount);
+
     AddExtensions(physicalDevice, createInfo);
     EnableFeatures(physicalDevice, createInfo);
 }
 
+// Streamline's queues the driver has no free one for stand in for each other, a queue of the game is the last resort
+void DLSSG_Vk::FillMissingQueues(VkPhysicalDevice physicalDevice,
+                                 const std::vector<VkDeviceQueueCreateInfo>& gameQueues)
+{
+    uint32_t familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, families.data());
+
+    // The game's last queue of the family with the fewest other capabilities, async compute before graphics
+    auto borrow = [&](const ExtraQueue& wanted)
+    {
+        ExtraQueue picked {};
+        int fewestExtra = INT_MAX;
+
+        for (const auto& info : gameQueues)
+        {
+            // vkGetDeviceQueue doesn't return queues with flags
+            if (info.flags != 0 || info.queueCount == 0 || info.queueFamilyIndex >= familyCount)
+                continue;
+
+            const auto flags = families[info.queueFamilyIndex].queueFlags;
+
+            if ((flags & wanted.flags) != wanted.flags ||
+                (wanted.present &&
+                 !vkGetPhysicalDeviceWin32PresentationSupportKHR(physicalDevice, info.queueFamilyIndex)))
+            {
+                continue;
+            }
+
+            if (int extra = std::popcount(flags & ~wanted.flags); extra < fewestExtra)
+            {
+                fewestExtra = extra;
+                picked.family = info.queueFamilyIndex;
+                picked.index = info.queueCount - 1;
+                picked.borrowed = true;
+            }
+        }
+
+        return picked;
+    };
+
+    // All queues of a kind have to be of one family, the first reserved one decides which
+    auto fill = [&](const char* name, std::span<ExtraQueue> kind, const ExtraQueue* other)
+    {
+        if (kind.empty())
+            return;
+
+        ExtraQueue standIn {};
+        const auto reserved = std::ranges::find_if(kind, [](const auto& queue) { return queue.family != UINT32_MAX; });
+
+        if (reserved != kind.end())
+            standIn = *reserved;
+        else if (other != nullptr && other->family != UINT32_MAX &&
+                 (families[other->family].queueFlags & kind[0].flags) == kind[0].flags)
+            standIn = *other;
+        else
+            standIn = borrow(kind[0]);
+
+        if (standIn.family == UINT32_MAX)
+            return;
+
+        for (auto& queue : kind)
+        {
+            if (queue.family == standIn.family)
+                continue;
+
+            queue.family = standIn.family;
+            queue.index = standIn.index;
+            queue.borrowed = standIn.borrowed;
+
+            LOG_INFO("No free queue for one of Streamline's {} queues, it shares family: {}, index: {}{}", name,
+                     queue.family, queue.index, queue.borrowed ? " with the game" : "");
+        }
+    };
+
+    // The generated frames are presented from the graphics queue, it's the first to get one of its own
+    const auto queues = std::span(_extraQueues);
+    fill("graphics", queues.first(_graphicsQueueCount), nullptr);
+    fill("compute", queues.subspan(_graphicsQueueCount), _graphicsQueueCount > 0 ? &queues[0] : nullptr);
+}
+
+// Streamline uses its queues of a kind as consecutive ones of one family
+bool DLSSG_Vk::HasConsecutiveQueues(uint32_t first, uint32_t count) const
+{
+    for (uint32_t i = first; i < first + count; i++)
+    {
+        if (_extraQueues[i].family != _extraQueues[first].family ||
+            _extraQueues[i].index != _extraQueues[first].index + (i - first))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void DLSSG_Vk::OnDeviceCreated(VkDevice device)
+{
+    // Of a previous device that's still there
+    for (auto& queue : _extraQueues)
+        queue.queue = VK_NULL_HANDLE;
+
+    IFGFeature_Vk::OnDeviceCreated(device);
+
+    _queuesAliased = false;
+
+    std::vector<VkQueue> shared;
+    std::vector<SharedQueues_Vk::Alias> aliases;
+
+    for (uint32_t i = 0; i < _extraQueues.size(); i++)
+    {
+        const auto& queue = _extraQueues[i];
+
+        // SetupStreamline reports it
+        if (queue.queue == VK_NULL_HANDLE)
+            return;
+
+        if (queue.borrowed || std::ranges::count(_extraQueues, queue.queue, &ExtraQueue::queue) > 1)
+            shared.push_back(queue.queue);
+
+        aliases.push_back({ queue.family, _firstAliasIndex + i, queue.queue });
+    }
+
+    if (shared.empty() && HasConsecutiveQueues(0, _graphicsQueueCount) &&
+        HasConsecutiveQueues(_graphicsQueueCount, _computeQueueCount))
+    {
+        return;
+    }
+
+    _queuesAliased = SharedQueues_Vk::Enable(device, shared, std::move(aliases));
+
+    // They can't be shared without the locks
+    if (!_queuesAliased)
+    {
+        for (auto& queue : _extraQueues)
+            queue.queue = VK_NULL_HANDLE;
+    }
+}
+
 void DLSSG_Vk::OnDeviceDestroyed()
 {
+    const auto device = _device;
+
     Disable();
 
     if (_slDevice == _device)
@@ -156,6 +318,9 @@ void DLSSG_Vk::OnDeviceDestroyed()
     DestroyPresentCopies();
 
     IFGFeature_Vk::OnDeviceDestroyed();
+
+    SharedQueues_Vk::Disable(device);
+    _queuesAliased = false;
 }
 
 void DLSSG_Vk::AddExtensions(VkPhysicalDevice physicalDevice, VkDeviceCreateInfo& createInfo)
@@ -263,37 +428,22 @@ bool DLSSG_Vk::SetupStreamline(VkDevice device)
         return false;
     }
 
-    // Streamline uses its queues of a kind as consecutive ones of one family. Sharing the game's instead breaks, its
-    // DLSSG submits to them from its own threads.
-    auto hasQueues = [&](uint32_t first, uint32_t count)
-    {
-        for (uint32_t i = first; i < first + count; i++)
-        {
-            auto& queue = _extraQueues[i];
-
-            if (queue.queue == VK_NULL_HANDLE || queue.family != _extraQueues[first].family ||
-                queue.index != _extraQueues[first].index + (i - first))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    };
-
-    if (!hasQueues(0, _graphicsQueueCount) || !hasQueues(_graphicsQueueCount, _computeQueueCount))
+    if (std::ranges::any_of(_extraQueues, [](const auto& queue) { return queue.queue == VK_NULL_HANDLE; }))
     {
         LOG_ERROR(
-            "DLSSG needs {} graphics and {} compute queues next to the game's, the GPU driver doesn't have enough "
-            "free ones (RADV for example), DLSSG is disabled",
+            "DLSSG needs {} graphics and {} compute queues, the GPU driver has none it can use or share, DLSSG is "
+            "disabled",
             _graphicsQueueCount, _computeQueueCount);
         return false;
     }
 
     auto queueStart = [&](uint32_t first, uint32_t count)
     {
-        return count > 0 ? std::pair { _extraQueues[first].family, _extraQueues[first].index }
-                         : std::pair { _gameQueueFamily, 0u };
+        if (count == 0)
+            return std::pair { _gameQueueFamily, 0u };
+
+        return std::pair { _extraQueues[first].family,
+                           _queuesAliased ? _firstAliasIndex + first : _extraQueues[first].index };
     };
 
     sl::VulkanInfo info {};
@@ -303,8 +453,8 @@ bool DLSSG_Vk::SetupStreamline(VkDevice device)
     std::tie(info.graphicsQueueFamily, info.graphicsQueueIndex) = queueStart(0, _graphicsQueueCount);
     std::tie(info.computeQueueFamily, info.computeQueueIndex) = queueStart(_graphicsQueueCount, _computeQueueCount);
 
-    LOG_INFO("Streamline's graphics queue: {}/{}, compute queue: {}/{}", info.graphicsQueueFamily,
-             info.graphicsQueueIndex, info.computeQueueFamily, info.computeQueueIndex);
+    LOG_INFO("Streamline's graphics queue: {}/{}, compute queue: {}/{}, aliased: {}", info.graphicsQueueFamily,
+             info.graphicsQueueIndex, info.computeQueueFamily, info.computeQueueIndex, _queuesAliased);
 
     if (!StreamlineProxy::SetVulkanInfo(info))
         return false;

@@ -67,6 +67,7 @@ class IFGFeature_Vk : public virtual IFGFeature
         uint32_t family = UINT32_MAX;
         uint32_t index = 0;
         VkQueue queue = VK_NULL_HANDLE;
+        bool borrowed = false; // The game uses it too
     };
 
     std::vector<ExtraQueue> _extraQueues;

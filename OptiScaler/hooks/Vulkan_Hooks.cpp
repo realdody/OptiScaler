@@ -23,6 +23,7 @@
 #include <misc/DeferredRelease.h>
 #include "Reflex_Hooks.h"
 #include "ExactSwapchain_Vk.h"
+#include "SharedQueues_Vk.h"
 
 #include <spoofing/Vulkan_Spoofing.h>
 #include <hudfix/Hudfix_Vk.h>
@@ -325,7 +326,7 @@ static VkResult FGOutputQueuePresent(VkQueue queue, const VkPresentInfoKHR* pPre
     MenuCommon::FGOutputPresent();
     Lfx2Device::vk_driver_present();
     ScopedVulkanCreatingSC scopedVulkanCreatingSC {};
-    return o_QueuePresentKHR(queue, pPresentInfo);
+    return SharedQueues_Vk::Present(o_QueuePresentKHR, queue, pPresentInfo);
 }
 
 // The FG output's or the driver's images of the game's swapchain, the ones below ExactSwapchain_Vk
@@ -568,14 +569,20 @@ static VkResult hkvkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain
 
 // Streamline may cache these pointers before its plugin becomes shared with the game.
 // Bypass overlay detours but decide ownership at invocation, not at proc-address lookup.
+// Its vkGetDeviceQueue knows the queues that stand in for missing ones.
 static PFN_vkVoidFunction StreamlineSwapchainFunction(const char* pName, void* returnAddress)
 {
-    if (VulkanHooks::OriginalSwapchainFunction(pName) == nullptr ||
+    const bool isGetDeviceQueue = std::strcmp(pName, "vkGetDeviceQueue") == 0;
+
+    if ((!isGetDeviceQueue && VulkanHooks::OriginalSwapchainFunction(pName) == nullptr) ||
         (!StreamlineProxy::IsOwnCallOnCurrentThread() &&
          !State::Instance().IsOptiStreamlineModule(Util::GetCallerModule(returnAddress))))
     {
         return nullptr;
     }
+
+    if (isGetDeviceQueue)
+        return (PFN_vkVoidFunction) SharedQueues_Vk::GetDeviceQueue;
 
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)
         return (PFN_vkVoidFunction) hkvkCreateSwapchainKHR;
@@ -1561,7 +1568,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     if (IsPassThroughPresent(pPresentInfo))
     {
         ScopedVulkanCreatingSC scopedVulkanCreatingSC {};
-        return o_QueuePresentKHR(queue, pPresentInfo);
+        return SharedQueues_Vk::Present(o_QueuePresentKHR, queue, pPresentInfo);
     }
 
     LOG_FUNC();
@@ -1720,7 +1727,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
         if (!dxgiBacked)
             Lfx2Device::vk_driver_present();
 
-        result = o_QueuePresentKHR(queue, &localPresentInfo);
+        result = SharedQueues_Vk::Present(o_QueuePresentKHR, queue, &localPresentInfo);
     }
 
     // dxvk/vkd3d-proton's are counted by the DXGI swapchain

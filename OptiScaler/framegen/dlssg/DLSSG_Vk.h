@@ -32,11 +32,19 @@ class DLSSG_Vk : public virtual IFGFeature_Vk, public DLSSG_Common
     // What Streamline needs from the game's device, the extra queues are graphics ones first, then compute ones
     uint32_t _graphicsQueueCount = 0;
     uint32_t _computeQueueCount = 0;
+
+    // Some of the queues are shared or not where Streamline looks for them. It gets them by their place in
+    // _extraQueues from this index on then, through SharedQueues_Vk.
+    bool _queuesAliased = false;
+    uint32_t _firstAliasIndex = 0;
+
     std::vector<std::string> _requiredExtensions;
     std::vector<std::string> _requiredFeatures12;
     std::vector<std::string> _requiredFeatures13;
     std::vector<const char*> _deviceExtensions;
 
+    void FillMissingQueues(VkPhysicalDevice physicalDevice, const std::vector<VkDeviceQueueCreateInfo>& gameQueues);
+    bool HasConsecutiveQueues(uint32_t first, uint32_t count) const;
     bool SetupStreamline(VkDevice device);
     void ShowSurface(VkSurfaceKHR surface);
     void AddExtensions(VkPhysicalDevice physicalDevice, VkDeviceCreateInfo& createInfo);
@@ -128,6 +136,7 @@ class DLSSG_Vk : public virtual IFGFeature_Vk, public DLSSG_Common
 
     // IFGFeature_Vk
     void PrepareDevice(VkPhysicalDevice physicalDevice, VkDeviceCreateInfo& createInfo) override final;
+    void OnDeviceCreated(VkDevice device) override final;
     void OnDeviceDestroyed() override final;
 
     // Streamline's sl.reflex sets the sleep mode on it
